@@ -290,56 +290,38 @@ pub const Store = struct {
         return id;
     }
 
+    fn writeJsonlLine(self: *Store, file: std.fs.File, id: []const u8, from: []const u8, to: []const u8, subject: []const u8, body: []const u8, thread_id: []const u8, status: []const u8, created: i64) !void {
+        var dynamic_buf: std.ArrayList(u8) = .empty;
+        defer dynamic_buf.deinit(self.allocator);
+        const writer = dynamic_buf.writer(self.allocator);
+
+        try writer.writeAll("{\"id\":\"");
+        try writer.writeAll(id);
+        try writer.writeAll("\",\"from\":");
+        try writeJsonString(writer, from);
+        try writer.writeAll(",\"to\":");
+        try writeJsonString(writer, to);
+        try writer.writeAll(",\"subject\":");
+        try writeJsonString(writer, subject);
+        try writer.writeAll(",\"body\":");
+        try writeJsonString(writer, body);
+        try writer.print(",\"thread_id\":\"{s}\",\"status\":\"{s}\",\"created_at\":{d}}}\n", .{ thread_id, status, created });
+
+        _ = try file.write(dynamic_buf.items);
+    }
+
     fn appendJsonl(self: *Store, id: []const u8, from: []const u8, to: []const u8, subject: []const u8, body: []const u8, thread_id: []const u8, status: []const u8, created: i64) !void {
         const file = std.fs.openFileAbsolute(self.jsonl_path, .{ .mode = .read_write }) catch |err| {
             if (err == error.FileNotFound) {
-                return self.createAndAppendJsonl(id, from, to, subject, body, thread_id, status, created);
+                const new_file = try std.fs.createFileAbsolute(self.jsonl_path, .{});
+                defer new_file.close();
+                return self.writeJsonlLine(new_file, id, from, to, subject, body, thread_id, status, created);
             }
             return err;
         };
         defer file.close();
         try file.seekFromEnd(0);
-
-        var buf: [8192]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const writer = fbs.writer();
-
-        try writer.writeAll("{\"id\":\"");
-        try writer.writeAll(id);
-        try writer.writeAll("\",\"from\":");
-        try writeJsonString(writer, from);
-        try writer.writeAll(",\"to\":");
-        try writeJsonString(writer, to);
-        try writer.writeAll(",\"subject\":");
-        try writeJsonString(writer, subject);
-        try writer.writeAll(",\"body\":");
-        try writeJsonString(writer, body);
-        try writer.print(",\"thread_id\":\"{s}\",\"status\":\"{s}\",\"created_at\":{d}}}\n", .{ thread_id, status, created });
-
-        _ = try file.write(fbs.getWritten());
-    }
-
-    fn createAndAppendJsonl(self: *Store, id: []const u8, from: []const u8, to: []const u8, subject: []const u8, body: []const u8, thread_id: []const u8, status: []const u8, created: i64) !void {
-        const file = try std.fs.createFileAbsolute(self.jsonl_path, .{});
-        defer file.close();
-
-        var buf: [8192]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const writer = fbs.writer();
-
-        try writer.writeAll("{\"id\":\"");
-        try writer.writeAll(id);
-        try writer.writeAll("\",\"from\":");
-        try writeJsonString(writer, from);
-        try writer.writeAll(",\"to\":");
-        try writeJsonString(writer, to);
-        try writer.writeAll(",\"subject\":");
-        try writeJsonString(writer, subject);
-        try writer.writeAll(",\"body\":");
-        try writeJsonString(writer, body);
-        try writer.print(",\"thread_id\":\"{s}\",\"status\":\"{s}\",\"created_at\":{d}}}\n", .{ thread_id, status, created });
-
-        _ = try file.write(fbs.getWritten());
+        try self.writeJsonlLine(file, id, from, to, subject, body, thread_id, status, created);
     }
 
     pub fn fetchMessage(self: *Store, id_input: []const u8) !Message {
