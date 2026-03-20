@@ -102,7 +102,14 @@ src/
 ├── store.zig     # Storage layer (JSONL + SQLite)
 ├── sqlite.zig    # SQLite bindings
 ├── ids.zig       # ULID generation
+├── tests.zig     # Test suite (57 tests)
 └── root.zig      # Library exports
+```
+
+## Testing
+
+```bash
+zig build test    # run all 57 tests
 ```
 
 ## Part of sprawl
