@@ -8,6 +8,7 @@ pub fn build(b: *std.Build) void {
     const sqlite_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
     sqlite_mod.addIncludePath(b.path("vendor/sqlite"));
     sqlite_mod.addCSourceFile(.{
@@ -23,12 +24,12 @@ pub fn build(b: *std.Build) void {
         .root_module = sqlite_mod,
         .linkage = .static,
     });
-    sqlite.linkLibC();
 
     // Main library module
     const lib_mod = b.addModule("box", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        .link_libc = true,
     });
     lib_mod.addIncludePath(b.path("vendor/sqlite"));
 
@@ -45,7 +46,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe.root_module.addIncludePath(b.path("vendor/sqlite"));
-    exe.linkLibrary(sqlite);
+    exe.root_module.linkLibrary(sqlite);
     b.installArtifact(exe);
 
     // Run step
@@ -57,10 +58,13 @@ pub fn build(b: *std.Build) void {
         run_cmd.addArgs(args);
     }
 
-    // Test step
+    // Test step. Tests live in src/tests.zig (imported by root.zig). CLI
+    // tests shell out to the installed binary via the BOX_BIN env var.
     const lib_tests = b.addTest(.{ .root_module = lib_mod });
-    lib_tests.linkLibrary(sqlite);
+    lib_tests.root_module.linkLibrary(sqlite);
     const run_lib_tests = b.addRunArtifact(lib_tests);
+    run_lib_tests.setEnvironmentVariable("BOX_BIN", b.getInstallPath(.bin, "box"));
+    run_lib_tests.step.dependOn(b.getInstallStep());
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_lib_tests.step);
 }

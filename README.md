@@ -4,13 +4,16 @@ A mailbox messaging system for multi-agent orchestration. Built in Zig with dual
 
 ## Features
 
-- **ULID IDs**: Sortable, prefix-matchable identifiers (`msg_01HX...`)
+- **ULID IDs**: Sortable, prefix-matchable identifiers (`01HX...`)
 - **Dual storage**: JSONL (git-friendly source of truth) + SQLite (fast queries, FTS5 search)
+- **Concurrency-safe**: O_APPEND atomic JSONL appends, WAL + busy retry on the DB side — safe for many agents sending at once
 - **Recipient routing**: Messages addressed to specific agents
 - **Thread support**: Reply chains with `reply_to`
 - **Status tracking**: unread, read, archived
 
 ## Installation
+
+Requires Zig 0.16.
 
 ```bash
 cd ~/src/hack/box
@@ -21,7 +24,7 @@ zig build -Doptimize=ReleaseFast
 ## Usage
 
 ```bash
-# Initialize store
+# Initialize store (at $BOX_STORE if set, else ./.box)
 box init
 
 # Send messages
@@ -70,7 +73,7 @@ Store discovery: `BOX_STORE` env var → walk up directory tree looking for `.bo
 
 ```
 Message:
-  id: string (msg_ULID)
+  id: string (26-char ULID)
   from: string
   to: string
   subject: string
@@ -78,14 +81,14 @@ Message:
   status: "unread" | "read" | "archived"
   reply_to: string?
   thread_id: string?
-  created_at: ISO8601
+  created_at: ISO8601 in --json output (stored as epoch ms in JSONL/DB)
 ```
 
 ## Project Status
 
 **Status: Working**
 
-Built with Zig 0.15. All core functionality implemented:
+Built with Zig 0.16. All core functionality implemented:
 - [x] Send/receive messages
 - [x] Recipient-based routing (`inbox` command)
 - [x] Reply threading (`thread` command)
@@ -102,14 +105,14 @@ src/
 ├── store.zig     # Storage layer (JSONL + SQLite)
 ├── sqlite.zig    # SQLite bindings
 ├── ids.zig       # ULID generation
-├── tests.zig     # Test suite (57 tests)
+├── tests.zig     # Test suite (63 tests, incl. CLI end-to-end)
 └── root.zig      # Library exports
 ```
 
 ## Testing
 
 ```bash
-zig build test    # run all 57 tests
+zig build test    # run all 63 tests
 ```
 
 ## Part of sprawl

@@ -2,25 +2,25 @@ const std = @import("std");
 const sqlite = @import("sqlite.zig");
 const ids = @import("ids.zig");
 
-fn writeJsonString(writer: anytype, s: []const u8) !void {
-    try writer.writeByte('"');
+fn writeJsonStringList(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    try buf.append(allocator, '"');
     for (s) |c| {
         switch (c) {
-            '"' => try writer.writeAll("\\\""),
-            '\\' => try writer.writeAll("\\\\"),
-            '\n' => try writer.writeAll("\\n"),
-            '\r' => try writer.writeAll("\\r"),
-            '\t' => try writer.writeAll("\\t"),
+            '"' => try buf.appendSlice(allocator, "\\\""),
+            '\\' => try buf.appendSlice(allocator, "\\\\"),
+            '\n' => try buf.appendSlice(allocator, "\\n"),
+            '\r' => try buf.appendSlice(allocator, "\\r"),
+            '\t' => try buf.appendSlice(allocator, "\\t"),
             else => {
                 if (c < 0x20) {
-                    try writer.print("\\u{x:0>4}", .{c});
+                    try buf.print(allocator, "\\u{x:0>4}", .{c});
                 } else {
-                    try writer.writeByte(c);
+                    try buf.append(allocator, c);
                 }
             },
         }
     }
-    try writer.writeByte('"');
+    try buf.append(allocator, '"');
 }
 
 pub const StoreError = error{
@@ -53,12 +53,13 @@ pub const Message = struct {
 
 pub const Store = struct {
     allocator: std.mem.Allocator,
+    io: std.Io,
     db: *sqlite.c.sqlite3,
     store_dir: []const u8,
     jsonl_path: []const u8,
     ulid: ids.Generator,
 
-    pub fn open(allocator: std.mem.Allocator, store_dir: []const u8) !Store {
+    pub fn open(allocator: std.mem.Allocator, io: std.Io, store_dir: []const u8) !Store {
         const db_path = try std.fs.path.join(allocator, &.{ store_dir, "messages.db" });
         defer allocator.free(db_path);
         const jsonl_path = try std.fs.path.join(allocator, &.{ store_dir, "messages.jsonl" });
@@ -72,10 +73,11 @@ pub const Store = struct {
 
         var store = Store{
             .allocator = allocator,
+            .io = io,
             .db = db,
             .store_dir = try allocator.dupe(u8, store_dir),
             .jsonl_path = jsonl_path,
-            .ulid = ids.Generator.init(seedFromTime()),
+            .ulid = ids.Generator.init(ids.seedFromTime(io)),
         };
         errdefer allocator.free(store.store_dir);
 
@@ -92,9 +94,12 @@ pub const Store = struct {
     }
 
     fn setPragmas(self: *Store) !void {
+        // Set busy_timeout first so every subsequent statement — including
+        // PRAGMA journal_mode=WAL, which can contend with concurrent writers
+        // when many processes race to open a fresh store — inherits the wait.
+        try sqlite.exec(self.db, "PRAGMA busy_timeout=30000;");
         try sqlite.exec(self.db, "PRAGMA journal_mode=WAL;");
         try sqlite.exec(self.db, "PRAGMA synchronous=NORMAL;");
-        try sqlite.exec(self.db, "PRAGMA busy_timeout=30000;");
         try sqlite.exec(self.db, "PRAGMA foreign_keys=ON;");
     }
 
@@ -152,10 +157,10 @@ pub const Store = struct {
     }
 
     fn importIfNeeded(self: *Store) !void {
-        const file = std.fs.openFileAbsolute(self.jsonl_path, .{}) catch return;
-        defer file.close();
-        const stat = try file.stat();
-        const size: i64 = @intCast(stat.size);
+        const file = std.Io.Dir.openFileAbsolute(self.io, self.jsonl_path, .{}) catch return;
+        defer file.close(self.io);
+        const len = try file.length(self.io);
+        const size: i64 = @intCast(len);
 
         const stored_offset = (try self.getMetaInt("jsonl_offset")) orelse 0;
         if (size == stored_offset) return;
@@ -173,19 +178,17 @@ pub const Store = struct {
     }
 
     fn importFromOffset(self: *Store, offset: i64) !void {
-        const file = std.fs.openFileAbsolute(self.jsonl_path, .{}) catch return;
-        defer file.close();
+        const file = std.Io.Dir.openFileAbsolute(self.io, self.jsonl_path, .{}) catch return;
+        defer file.close(self.io);
 
-        const stat = try file.stat();
-        const size = stat.size;
+        const size = try file.length(self.io);
         if (size <= @as(u64, @intCast(offset))) return;
 
         const read_size = size - @as(u64, @intCast(offset));
         const content = try self.allocator.alloc(u8, read_size);
         defer self.allocator.free(content);
 
-        try file.seekTo(@intCast(offset));
-        const bytes_read = try file.readAll(content);
+        const bytes_read = try file.readPositionalAll(self.io, content, @intCast(offset));
         const actual_content = content[0..bytes_read];
 
         var lines = std.mem.splitScalar(u8, actual_content, '\n');
@@ -197,22 +200,34 @@ pub const Store = struct {
         try self.setMetaInt("jsonl_offset", @intCast(size));
     }
 
+    /// Import one JSONL line. Later lines for the same id win (a status
+    /// change appends a full record with the new status), so this REPLACEs.
+    /// The old row's FTS entry must be dropped by its old rowid first —
+    /// INSERT OR REPLACE deletes + reinserts under a fresh rowid, and an
+    /// orphaned FTS row would surface duplicate or stale search hits once
+    /// SQLite reuses the rowid.
     fn importLine(self: *Store, line: []const u8) !void {
-        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, line, .{}) catch return;
+        var trimmed = line;
+        if (trimmed.len > 0 and trimmed[trimmed.len - 1] == '\r') trimmed = trimmed[0 .. trimmed.len - 1];
+        if (trimmed.len == 0) return;
+
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{}) catch return;
         defer parsed.deinit();
 
         if (parsed.value != .object) return;
         const obj = parsed.value.object;
 
-        const id = (obj.get("id") orelse return).string;
-        const from = (obj.get("from") orelse return).string;
-        const to = (obj.get("to") orelse return).string;
-        const subject = (obj.get("subject") orelse return).string;
-        const body = if (obj.get("body")) |v| (if (v == .string) v.string else "") else "";
-        const thread_id = if (obj.get("thread_id")) |v| (if (v == .string) v.string else id) else id;
-        const status = if (obj.get("status")) |v| (if (v == .string) v.string else "unread") else "unread";
+        const id = jsonString(obj.get("id")) orelse return;
+        const from = jsonString(obj.get("from")) orelse return;
+        const to = jsonString(obj.get("to")) orelse return;
+        const subject = jsonString(obj.get("subject")) orelse return;
+        const body = jsonString(obj.get("body")) orelse "";
+        const thread_id = jsonString(obj.get("thread_id")) orelse id;
+        const status = jsonString(obj.get("status")) orelse "unread";
         const created_val = obj.get("created_at") orelse return;
         const created: i64 = if (created_val == .integer) created_val.integer else 0;
+
+        try self.dropFtsForId(id);
 
         const stmt = try sqlite.prepare(self.db,
             \\INSERT OR REPLACE INTO messages(id, sender, recipient, subject, body, thread_id, status, created_at)
@@ -233,6 +248,18 @@ pub const Store = struct {
         try self.updateFts(rowid, subject, body);
     }
 
+    fn dropFtsForId(self: *Store, id: []const u8) !void {
+        const stmt = try sqlite.prepare(self.db, "SELECT rowid FROM messages WHERE id = ?;");
+        defer sqlite.finalize(stmt);
+        try sqlite.bindText(stmt, 1, id);
+        if (try sqlite.step(stmt)) {
+            const del = try sqlite.prepare(self.db, "DELETE FROM messages_fts WHERE rowid = ?;");
+            defer sqlite.finalize(del);
+            try sqlite.bindInt64(del, 1, sqlite.columnInt64(stmt, 0));
+            _ = try sqlite.step(del);
+        }
+    }
+
     fn updateFts(self: *Store, rowid: i64, subject: []const u8, body: []const u8) !void {
         const del = try sqlite.prepare(self.db, "DELETE FROM messages_fts WHERE rowid = ?;");
         defer sqlite.finalize(del);
@@ -248,8 +275,26 @@ pub const Store = struct {
     }
 
     pub fn send(self: *Store, from: []const u8, to: []const u8, subject: []const u8, body: []const u8, reply_to: ?[]const u8) ![]u8 {
-        const now_ms: i64 = @intCast(std.time.milliTimestamp());
-        const id = try self.ulid.nextNow(self.allocator);
+        // Under heavy multi-writer contention (several agents sending at
+        // once) a few ms of SQLITE_BUSY can slip past PRAGMA busy_timeout.
+        // A tiny retry loop turns that into a stutter instead of a failure.
+        var attempt: u8 = 0;
+        while (true) : (attempt += 1) {
+            return self.sendOnce(from, to, subject, body, reply_to) catch |err| switch (err) {
+                sqlite.Error.SqliteBusy => {
+                    if (attempt >= 10) return err;
+                    const ms: u64 = @as(u64, 1) << @intCast(@min(attempt, 6));
+                    self.io.sleep(std.Io.Duration.fromMilliseconds(@intCast(ms)), .awake) catch {};
+                    continue;
+                },
+                else => return err,
+            };
+        }
+    }
+
+    fn sendOnce(self: *Store, from: []const u8, to: []const u8, subject: []const u8, body: []const u8, reply_to: ?[]const u8) ![]u8 {
+        const now_ms: i64 = std.Io.Clock.now(.real, self.io).toMilliseconds();
+        const id = try self.ulid.nextNow(self.io, self.allocator);
         errdefer self.allocator.free(id);
 
         var thread_id: []const u8 = id;
@@ -268,6 +313,12 @@ pub const Store = struct {
         }
         defer if (thread_alloc) self.allocator.free(thread_id);
 
+        // Build the JSONL record before touching the database so a build
+        // failure has zero side effects. The JSONL is the source of truth.
+        var record: std.ArrayList(u8) = .empty;
+        defer record.deinit(self.allocator);
+        try buildJsonlRecord(&record, self.allocator, id, from, to, subject, body, thread_id, "unread", now_ms);
+
         const stmt = try sqlite.prepare(self.db,
             \\INSERT INTO messages(id, sender, recipient, subject, body, thread_id, status, created_at)
             \\VALUES (?, ?, ?, ?, ?, ?, 'unread', ?);
@@ -285,43 +336,79 @@ pub const Store = struct {
         const rowid = sqlite.lastInsertRowId(self.db);
         try self.updateFts(rowid, subject, body);
 
-        try self.appendJsonl(id, from, to, subject, body, thread_id, "unread", now_ms);
+        self.appendJsonl(record.items) catch |err| {
+            // The DB row committed but the source-of-truth append failed
+            // (disk full, permissions, ...). Roll the DB back best-effort so
+            // `list` never shows a message a rebuild would lose.
+            self.deleteMessage(id) catch {};
+            return err;
+        };
 
         return id;
     }
 
-    fn writeJsonlLine(self: *Store, file: std.fs.File, id: []const u8, from: []const u8, to: []const u8, subject: []const u8, body: []const u8, thread_id: []const u8, status: []const u8, created: i64) !void {
-        var dynamic_buf: std.ArrayList(u8) = .empty;
-        defer dynamic_buf.deinit(self.allocator);
-        const writer = dynamic_buf.writer(self.allocator);
-
-        try writer.writeAll("{\"id\":\"");
-        try writer.writeAll(id);
-        try writer.writeAll("\",\"from\":");
-        try writeJsonString(writer, from);
-        try writer.writeAll(",\"to\":");
-        try writeJsonString(writer, to);
-        try writer.writeAll(",\"subject\":");
-        try writeJsonString(writer, subject);
-        try writer.writeAll(",\"body\":");
-        try writeJsonString(writer, body);
-        try writer.print(",\"thread_id\":\"{s}\",\"status\":\"{s}\",\"created_at\":{d}}}\n", .{ thread_id, status, created });
-
-        _ = try file.write(dynamic_buf.items);
+    fn deleteMessage(self: *Store, id: []const u8) !void {
+        try self.dropFtsForId(id);
+        const stmt = try sqlite.prepare(self.db, "DELETE FROM messages WHERE id = ?;");
+        defer sqlite.finalize(stmt);
+        try sqlite.bindText(stmt, 1, id);
+        _ = try sqlite.step(stmt);
     }
 
-    fn appendJsonl(self: *Store, id: []const u8, from: []const u8, to: []const u8, subject: []const u8, body: []const u8, thread_id: []const u8, status: []const u8, created: i64) !void {
-        const file = std.fs.openFileAbsolute(self.jsonl_path, .{ .mode = .read_write }) catch |err| {
-            if (err == error.FileNotFound) {
-                const new_file = try std.fs.createFileAbsolute(self.jsonl_path, .{});
-                defer new_file.close();
-                return self.writeJsonlLine(new_file, id, from, to, subject, body, thread_id, status, created);
+    fn buildJsonlRecord(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, id: []const u8, from: []const u8, to: []const u8, subject: []const u8, body: []const u8, thread_id: []const u8, status: []const u8, created: i64) !void {
+        try buf.appendSlice(allocator, "{\"id\":\"");
+        try buf.appendSlice(allocator, id);
+        try buf.appendSlice(allocator, "\",\"from\":");
+        try writeJsonStringList(buf, allocator, from);
+        try buf.appendSlice(allocator, ",\"to\":");
+        try writeJsonStringList(buf, allocator, to);
+        try buf.appendSlice(allocator, ",\"subject\":");
+        try writeJsonStringList(buf, allocator, subject);
+        try buf.appendSlice(allocator, ",\"body\":");
+        try writeJsonStringList(buf, allocator, body);
+        try buf.print(allocator, ",\"thread_id\":\"{s}\",\"status\":\"{s}\",\"created_at\":{d}}}\n", .{ thread_id, status, created });
+    }
+
+    /// Atomically append one record to the JSONL file. We deliberately bypass
+    /// `std.Io.Dir`/`writePositionalAll` here because that path is a
+    /// length-then-write race that interleaves under concurrent writers.
+    /// Instead we open with `O_APPEND`, which makes each `write()` atomically
+    /// seek-to-end and write. Message bodies can exceed PIPE_BUF, so strict
+    /// POSIX atomicity is not guaranteed for large records — but a single
+    /// write() to a regular file is serialized by the kernel on the local
+    /// filesystems box runs on, and a short write is reported (and the DB
+    /// rolled back) rather than silently dropped.
+    fn appendJsonl(self: *Store, record: []const u8) !void {
+        // RDWR (not WRONLY) because the torn-tail check below preads the
+        // last byte through the same fd.
+        const fd = try std.posix.openat(
+            std.posix.AT.FDCWD,
+            self.jsonl_path,
+            .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true },
+            0o644,
+        );
+        defer _ = std.c.close(fd);
+
+        // Torn-tail repair: if a previous writer died mid-record (short write
+        // on disk full, kill -9), the file won't end in '\n' and appending
+        // here would glue our record onto the torn line — losing BOTH records
+        // on the next rebuild. A lone '\n' first isolates the damage to the
+        // torn record. If two writers race the repair, the extra blank line
+        // is skipped on import.
+        var stat: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &stat) != 0) return error.StatFailed;
+        if (stat.size > 0) {
+            var last: [1]u8 = undefined;
+            const got = std.c.pread(fd, &last, 1, stat.size - 1);
+            if (got == 1 and last[0] != '\n') {
+                const nl = std.c.write(fd, "\n", 1);
+                if (nl != 1) return error.WriteFailed;
             }
-            return err;
-        };
-        defer file.close();
-        try file.seekFromEnd(0);
-        try self.writeJsonlLine(file, id, from, to, subject, body, thread_id, status, created);
+        }
+
+        const n = std.c.write(fd, record.ptr, record.len);
+        if (n < 0) return error.WriteFailed;
+        if (@as(usize, @intCast(n)) != record.len) return error.ShortWrite;
     }
 
     pub fn fetchMessage(self: *Store, id_input: []const u8) !Message {
@@ -357,12 +444,24 @@ pub const Store = struct {
             return try self.allocator.dupe(u8, sqlite.columnText(exact, 0));
         }
 
-        const prefix_pattern = try std.fmt.allocPrint(self.allocator, "{s}%", .{input});
-        defer self.allocator.free(prefix_pattern);
+        // Escape LIKE metacharacters so a typo'd id containing '_' or '%'
+        // can't silently resolve to the wrong message ('_' matches any single
+        // character). ULIDs never contain these, so escaped input simply
+        // fails to match — the correct outcome.
+        var prefix_pattern: std.ArrayList(u8) = .empty;
+        defer prefix_pattern.deinit(self.allocator);
+        for (input) |ch| {
+            switch (ch) {
+                '%', '_', '\\' => try prefix_pattern.append(self.allocator, '\\'),
+                else => {},
+            }
+            try prefix_pattern.append(self.allocator, ch);
+        }
+        try prefix_pattern.append(self.allocator, '%');
 
-        const prefix_stmt = try sqlite.prepare(self.db, "SELECT id FROM messages WHERE id LIKE ? LIMIT 2;");
+        const prefix_stmt = try sqlite.prepare(self.db, "SELECT id FROM messages WHERE id LIKE ? ESCAPE '\\' LIMIT 2;");
         defer sqlite.finalize(prefix_stmt);
-        try sqlite.bindText(prefix_stmt, 1, prefix_pattern);
+        try sqlite.bindText(prefix_stmt, 1, prefix_pattern.items);
 
         var matches: std.ArrayList([]u8) = .empty;
         defer {
@@ -394,10 +493,15 @@ pub const Store = struct {
 
         var msg = try self.fetchMessage(id);
         defer msg.deinit(self.allocator);
-        try self.appendJsonl(msg.id, msg.from, msg.to, msg.subject, msg.body, msg.thread_id, status, msg.created_at);
+
+        var record: std.ArrayList(u8) = .empty;
+        defer record.deinit(self.allocator);
+        try buildJsonlRecord(&record, self.allocator, msg.id, msg.from, msg.to, msg.subject, msg.body, msg.thread_id, status, msg.created_at);
+        try self.appendJsonl(record.items);
     }
 };
 
-fn seedFromTime() u64 {
-    return @as(u64, @intCast(std.time.milliTimestamp())) ^ @as(u64, @intCast(std.time.nanoTimestamp() & 0xFFFFFFFF));
+fn jsonString(value: ?std.json.Value) ?[]const u8 {
+    const v = value orelse return null;
+    return if (v == .string) v.string else null;
 }

@@ -8,6 +8,16 @@ const StoreError = store_mod.StoreError;
 
 // ─── Test Helpers ───────────────────────────────────────────────────────────
 
+var test_counter: u64 = 0;
+
+/// Unique-enough suffix for temp dir names: wall-clock ms plus a process-local
+/// counter so tests running in the same millisecond never collide.
+fn uniqueSuffix() u64 {
+    test_counter += 1;
+    const ms: u64 = @intCast(std.Io.Clock.now(.real, std.testing.io).toMilliseconds());
+    return ms *% 100000 +% test_counter;
+}
+
 const TestCtx = struct {
     store: Store,
     dir: []const u8,
@@ -15,24 +25,24 @@ const TestCtx = struct {
 
     fn create() !TestCtx {
         const allocator = std.testing.allocator;
-        const ts: u64 = @intCast(std.time.nanoTimestamp());
+        const ts: u64 = uniqueSuffix();
         const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/box-test-{d}", .{ts});
         errdefer allocator.free(tmp_dir);
 
-        try std.fs.makeDirAbsolute(tmp_dir);
+        try std.Io.Dir.createDirAbsolute(std.testing.io, tmp_dir, .default_dir);
 
         const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.jsonl" });
         defer allocator.free(jsonl_path);
-        const f = try std.fs.createFileAbsolute(jsonl_path, .{});
-        f.close();
+        const f = try std.Io.Dir.createFileAbsolute(std.testing.io, jsonl_path, .{});
+        f.close(std.testing.io);
 
-        const s = try Store.open(allocator, tmp_dir);
+        const s = try Store.open(allocator, std.testing.io, tmp_dir);
         return .{ .store = s, .dir = tmp_dir, .allocator = allocator };
     }
 
     fn destroy(self: *TestCtx) void {
         self.store.deinit();
-        std.fs.deleteTreeAbsolute(self.dir) catch {};
+        std.Io.Dir.cwd().deleteTree(std.testing.io, self.dir) catch {};
         self.allocator.free(self.dir);
     }
 };
@@ -393,12 +403,12 @@ test "send writes to JSONL file" {
     const id = try ctx.store.send("alice", "bob", "JSONL test", "body here", null);
     defer ctx.allocator.free(id);
 
-    const file = try std.fs.openFileAbsolute(ctx.store.jsonl_path, .{});
-    defer file.close();
-    const stat = try file.stat();
-    const buf = try ctx.allocator.alloc(u8, stat.size);
+    const file = try std.Io.Dir.openFileAbsolute(std.testing.io, ctx.store.jsonl_path, .{});
+    defer file.close(std.testing.io);
+    const size = try file.length(std.testing.io);
+    const buf = try ctx.allocator.alloc(u8, size);
     defer ctx.allocator.free(buf);
-    _ = try file.readAll(buf);
+    _ = try file.readPositionalAll(std.testing.io, buf, 0);
 
     try std.testing.expect(std.mem.indexOf(u8, buf, id) != null);
     try std.testing.expect(std.mem.indexOf(u8, buf, "JSONL test") != null);
@@ -412,38 +422,38 @@ test "setStatus appends to JSONL" {
     const id = try ctx.store.send("alice", "bob", "Status JSONL", "", null);
     defer ctx.allocator.free(id);
 
-    const file_before = try std.fs.openFileAbsolute(ctx.store.jsonl_path, .{});
-    const stat_before = try file_before.stat();
-    file_before.close();
+    const file_before = try std.Io.Dir.openFileAbsolute(std.testing.io, ctx.store.jsonl_path, .{});
+    const size_before = try file_before.length(std.testing.io);
+    file_before.close(std.testing.io);
 
     try ctx.store.setStatus(id, "read");
 
-    const file_after = try std.fs.openFileAbsolute(ctx.store.jsonl_path, .{});
-    defer file_after.close();
-    const stat_after = try file_after.stat();
+    const file_after = try std.Io.Dir.openFileAbsolute(std.testing.io, ctx.store.jsonl_path, .{});
+    defer file_after.close(std.testing.io);
+    const size_after = try file_after.length(std.testing.io);
 
-    try std.testing.expect(stat_after.size > stat_before.size);
+    try std.testing.expect(size_after > size_before);
 }
 
 // ─── Store: JSONL Reopen / Reimport ─────────────────────────────────────────
 
 test "store reopen recovers messages from JSONL" {
     const allocator = std.testing.allocator;
-    const ts: u64 = @intCast(std.time.nanoTimestamp());
+    const ts: u64 = uniqueSuffix();
     const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/box-test-reopen-{d}", .{ts});
     defer allocator.free(tmp_dir);
-    defer std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, tmp_dir) catch {};
 
-    try std.fs.makeDirAbsolute(tmp_dir);
+    try std.Io.Dir.createDirAbsolute(std.testing.io, tmp_dir, .default_dir);
     const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.jsonl" });
     defer allocator.free(jsonl_path);
-    const f = try std.fs.createFileAbsolute(jsonl_path, .{});
-    f.close();
+    const f = try std.Io.Dir.createFileAbsolute(std.testing.io, jsonl_path, .{});
+    f.close(std.testing.io);
 
     var id_buf: [26]u8 = undefined;
 
     {
-        var store = try Store.open(allocator, tmp_dir);
+        var store = try Store.open(allocator, std.testing.io, tmp_dir);
         const id = try store.send("alice", "bob", "Persist", "body text", null);
         @memcpy(&id_buf, id);
         allocator.free(id);
@@ -453,16 +463,16 @@ test "store reopen recovers messages from JSONL" {
     // Delete DB files to force reimport
     const db_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.db" });
     defer allocator.free(db_path);
-    std.fs.deleteFileAbsolute(db_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, db_path) catch {};
     const wal_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.db-wal" });
     defer allocator.free(wal_path);
-    std.fs.deleteFileAbsolute(wal_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, wal_path) catch {};
     const shm_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.db-shm" });
     defer allocator.free(shm_path);
-    std.fs.deleteFileAbsolute(shm_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, shm_path) catch {};
 
     {
-        var store = try Store.open(allocator, tmp_dir);
+        var store = try Store.open(allocator, std.testing.io, tmp_dir);
         defer store.deinit();
 
         var msg = try store.fetchMessage(&id_buf);
@@ -478,21 +488,21 @@ test "store reopen recovers messages from JSONL" {
 
 test "store reopen recovers status changes" {
     const allocator = std.testing.allocator;
-    const ts: u64 = @intCast(std.time.nanoTimestamp());
+    const ts: u64 = uniqueSuffix();
     const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/box-test-reopen2-{d}", .{ts});
     defer allocator.free(tmp_dir);
-    defer std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, tmp_dir) catch {};
 
-    try std.fs.makeDirAbsolute(tmp_dir);
+    try std.Io.Dir.createDirAbsolute(std.testing.io, tmp_dir, .default_dir);
     const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.jsonl" });
     defer allocator.free(jsonl_path);
-    const f = try std.fs.createFileAbsolute(jsonl_path, .{});
-    f.close();
+    const f = try std.Io.Dir.createFileAbsolute(std.testing.io, jsonl_path, .{});
+    f.close(std.testing.io);
 
     var id_buf: [26]u8 = undefined;
 
     {
-        var store = try Store.open(allocator, tmp_dir);
+        var store = try Store.open(allocator, std.testing.io, tmp_dir);
         const id = try store.send("alice", "bob", "Status persist", "", null);
         @memcpy(&id_buf, id);
         try store.setStatus(id, "archived");
@@ -503,16 +513,16 @@ test "store reopen recovers status changes" {
     // Delete DB
     const db_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.db" });
     defer allocator.free(db_path);
-    std.fs.deleteFileAbsolute(db_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, db_path) catch {};
     const wal_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.db-wal" });
     defer allocator.free(wal_path);
-    std.fs.deleteFileAbsolute(wal_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, wal_path) catch {};
     const shm_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.db-shm" });
     defer allocator.free(shm_path);
-    std.fs.deleteFileAbsolute(shm_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, shm_path) catch {};
 
     {
-        var store = try Store.open(allocator, tmp_dir);
+        var store = try Store.open(allocator, std.testing.io, tmp_dir);
         defer store.deinit();
 
         var msg = try store.fetchMessage(&id_buf);
@@ -599,21 +609,21 @@ test "send with control characters in body" {
 
 test "JSONL roundtrip preserves special chars after reimport" {
     const allocator = std.testing.allocator;
-    const ts: u64 = @intCast(std.time.nanoTimestamp());
+    const ts: u64 = uniqueSuffix();
     const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/box-test-special-{d}", .{ts});
     defer allocator.free(tmp_dir);
-    defer std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, tmp_dir) catch {};
 
-    try std.fs.makeDirAbsolute(tmp_dir);
+    try std.Io.Dir.createDirAbsolute(std.testing.io, tmp_dir, .default_dir);
     const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.jsonl" });
     defer allocator.free(jsonl_path);
-    const f = try std.fs.createFileAbsolute(jsonl_path, .{});
-    f.close();
+    const f = try std.Io.Dir.createFileAbsolute(std.testing.io, jsonl_path, .{});
+    f.close(std.testing.io);
 
     var id_buf: [26]u8 = undefined;
 
     {
-        var store = try Store.open(allocator, tmp_dir);
+        var store = try Store.open(allocator, std.testing.io, tmp_dir);
         const id = try store.send("user\\name", "bob", "Subject with \"quotes\"", "Body with\nnewlines\tand\ttabs", null);
         @memcpy(&id_buf, id);
         allocator.free(id);
@@ -623,16 +633,16 @@ test "JSONL roundtrip preserves special chars after reimport" {
     // Delete DB to force reimport
     const db_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.db" });
     defer allocator.free(db_path);
-    std.fs.deleteFileAbsolute(db_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, db_path) catch {};
     const wal_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.db-wal" });
     defer allocator.free(wal_path);
-    std.fs.deleteFileAbsolute(wal_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, wal_path) catch {};
     const shm_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.db-shm" });
     defer allocator.free(shm_path);
-    std.fs.deleteFileAbsolute(shm_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, shm_path) catch {};
 
     {
-        var store = try Store.open(allocator, tmp_dir);
+        var store = try Store.open(allocator, std.testing.io, tmp_dir);
         defer store.deinit();
 
         var msg = try store.fetchMessage(&id_buf);
@@ -764,56 +774,56 @@ test "store opens with empty JSONL file" {
 
 test "store handles JSONL with trailing newlines" {
     const allocator = std.testing.allocator;
-    const ts: u64 = @intCast(std.time.nanoTimestamp());
+    const ts: u64 = uniqueSuffix();
     const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/box-test-trailing-{d}", .{ts});
     defer allocator.free(tmp_dir);
-    defer std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, tmp_dir) catch {};
 
-    try std.fs.makeDirAbsolute(tmp_dir);
+    try std.Io.Dir.createDirAbsolute(std.testing.io, tmp_dir, .default_dir);
     const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.jsonl" });
     defer allocator.free(jsonl_path);
-    const f = try std.fs.createFileAbsolute(jsonl_path, .{ .truncate = true });
-    _ = try f.write("\n\n\n");
-    f.close();
+    const f = try std.Io.Dir.createFileAbsolute(std.testing.io, jsonl_path, .{ .truncate = true });
+    try f.writeStreamingAll(std.testing.io, "\n\n\n");
+    f.close(std.testing.io);
 
-    var store = try Store.open(allocator, tmp_dir);
+    var store = try Store.open(allocator, std.testing.io, tmp_dir);
     defer store.deinit();
 }
 
 test "store handles malformed JSON lines" {
     const allocator = std.testing.allocator;
-    const ts: u64 = @intCast(std.time.nanoTimestamp());
+    const ts: u64 = uniqueSuffix();
     const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/box-test-malformed-{d}", .{ts});
     defer allocator.free(tmp_dir);
-    defer std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, tmp_dir) catch {};
 
-    try std.fs.makeDirAbsolute(tmp_dir);
+    try std.Io.Dir.createDirAbsolute(std.testing.io, tmp_dir, .default_dir);
     const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.jsonl" });
     defer allocator.free(jsonl_path);
-    const f = try std.fs.createFileAbsolute(jsonl_path, .{ .truncate = true });
-    _ = try f.write("not json at all\n{broken\n");
-    f.close();
+    const f = try std.Io.Dir.createFileAbsolute(std.testing.io, jsonl_path, .{ .truncate = true });
+    try f.writeStreamingAll(std.testing.io, "not json at all\n{broken\n");
+    f.close(std.testing.io);
 
-    var store = try Store.open(allocator, tmp_dir);
+    var store = try Store.open(allocator, std.testing.io, tmp_dir);
     defer store.deinit();
 }
 
 test "store handles JSONL with missing required fields" {
     const allocator = std.testing.allocator;
-    const ts: u64 = @intCast(std.time.nanoTimestamp());
+    const ts: u64 = uniqueSuffix();
     const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/box-test-missing-{d}", .{ts});
     defer allocator.free(tmp_dir);
-    defer std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, tmp_dir) catch {};
 
-    try std.fs.makeDirAbsolute(tmp_dir);
+    try std.Io.Dir.createDirAbsolute(std.testing.io, tmp_dir, .default_dir);
     const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.jsonl" });
     defer allocator.free(jsonl_path);
-    const f = try std.fs.createFileAbsolute(jsonl_path, .{ .truncate = true });
+    const f = try std.Io.Dir.createFileAbsolute(std.testing.io, jsonl_path, .{ .truncate = true });
     // Missing "from" and "subject" fields
-    _ = try f.write("{\"id\":\"TEST00000000000000000000\",\"to\":\"bob\",\"created_at\":1000}\n");
-    f.close();
+    try f.writeStreamingAll(std.testing.io, "{\"id\":\"TEST00000000000000000000\",\"to\":\"bob\",\"created_at\":1000}\n");
+    f.close(std.testing.io);
 
-    var store = try Store.open(allocator, tmp_dir);
+    var store = try Store.open(allocator, std.testing.io, tmp_dir);
     defer store.deinit();
 
     // Should not have been imported
@@ -939,4 +949,284 @@ test "inbox query filters by recipient and excludes archived" {
     try sqlite.bindText(stmt, 1, "bob");
     _ = try sqlite.step(stmt);
     try std.testing.expectEqual(@as(i32, 1), sqlite.columnInt(stmt, 0));
+}
+
+// ─── Store: Prefix Resolution Hardening ─────────────────────────────────────
+
+test "resolveId does not treat LIKE metacharacters as wildcards" {
+    var ctx = try TestCtx.create();
+    defer ctx.destroy();
+
+    const id1 = try ctx.store.send("a", "b", "One", "", null);
+    defer ctx.allocator.free(id1);
+    const id2 = try ctx.store.send("a", "b", "Two", "", null);
+    defer ctx.allocator.free(id2);
+
+    // '_' matches any single char in LIKE; unescaped it would match every id
+    // and report Ambiguous. Escaped, it matches nothing.
+    try std.testing.expectError(StoreError.MessageNotFound, ctx.store.resolveId("_"));
+    try std.testing.expectError(StoreError.MessageNotFound, ctx.store.resolveId("%"));
+}
+
+// ─── Store: Torn-Tail Repair ────────────────────────────────────────────────
+
+test "append after torn tail isolates the damaged record" {
+    const allocator = std.testing.allocator;
+    const ts: u64 = uniqueSuffix();
+    const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/box-test-torn-{d}", .{ts});
+    defer allocator.free(tmp_dir);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, tmp_dir) catch {};
+
+    try std.Io.Dir.createDirAbsolute(std.testing.io, tmp_dir, .default_dir);
+    const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.jsonl" });
+    defer allocator.free(jsonl_path);
+
+    // A record torn mid-write: no trailing newline.
+    const f = try std.Io.Dir.createFileAbsolute(std.testing.io, jsonl_path, .{});
+    try f.writeStreamingAll(std.testing.io, "{\"id\":\"TORN000000000000000000\",\"from\":\"x\",\"to\":\"y\",\"subj");
+    f.close(std.testing.io);
+
+    var store = try Store.open(allocator, std.testing.io, tmp_dir);
+    defer store.deinit();
+
+    const id = try store.send("alice", "bob", "After torn", "body", null);
+    defer allocator.free(id);
+
+    // The new record must land on its own line: the file must contain
+    // "...subj\n{"id":"<new>"...".
+    const file = try std.Io.Dir.openFileAbsolute(std.testing.io, jsonl_path, .{});
+    defer file.close(std.testing.io);
+    const size = try file.length(std.testing.io);
+    const buf = try allocator.alloc(u8, size);
+    defer allocator.free(buf);
+    _ = try file.readPositionalAll(std.testing.io, buf, 0);
+
+    try std.testing.expect(std.mem.indexOf(u8, buf, "subj\n{\"id\":\"") != null);
+
+    var msg = try store.fetchMessage(id);
+    defer msg.deinit(allocator);
+    try std.testing.expectEqualStrings("After torn", msg.subject);
+}
+
+// ─── Store: FTS Stays Deduplicated Across Status Replay ─────────────────────
+
+test "status change replayed on reimport does not duplicate FTS hits" {
+    const allocator = std.testing.allocator;
+    const ts: u64 = uniqueSuffix();
+    const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/box-test-ftsdup-{d}", .{ts});
+    defer allocator.free(tmp_dir);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, tmp_dir) catch {};
+
+    try std.Io.Dir.createDirAbsolute(std.testing.io, tmp_dir, .default_dir);
+    const jsonl_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.jsonl" });
+    defer allocator.free(jsonl_path);
+    const f = try std.Io.Dir.createFileAbsolute(std.testing.io, jsonl_path, .{});
+    f.close(std.testing.io);
+
+    {
+        var store = try Store.open(allocator, std.testing.io, tmp_dir);
+        const id = try store.send("alice", "bob", "ftsdedup target", "", null);
+        try store.setStatus(id, "read");
+        try store.setStatus(id, "archived");
+        allocator.free(id);
+        store.deinit();
+    }
+
+    // Force a full rebuild from the JSONL, which now holds three records for
+    // the same id (send + two status changes).
+    const db_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.db" });
+    defer allocator.free(db_path);
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, db_path) catch {};
+    const wal_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.db-wal" });
+    defer allocator.free(wal_path);
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, wal_path) catch {};
+    const shm_path = try std.fs.path.join(allocator, &.{ tmp_dir, "messages.db-shm" });
+    defer allocator.free(shm_path);
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, shm_path) catch {};
+
+    var store = try Store.open(allocator, std.testing.io, tmp_dir);
+    defer store.deinit();
+
+    const sql = "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH ?;";
+    const stmt = try sqlite.prepare(store.db, sql);
+    defer sqlite.finalize(stmt);
+    try sqlite.bindText(stmt, 1, "ftsdedup");
+    _ = try sqlite.step(stmt);
+    try std.testing.expectEqual(@as(i32, 1), sqlite.columnInt(stmt, 0));
+}
+
+// ─── CLI / End-to-End Tests ─────────────────────────────────────────────────
+//
+// These shell out to the installed `box` binary to validate the exact
+// command surface review-crew's orchestrator drives (init with BOX_STORE,
+// send, list --json, read --json) plus the multi-process append invariant.
+// They depend on $BOX_BIN being set by build.zig.
+
+fn boxBin() ?[]const u8 {
+    const c_str = std.c.getenv("BOX_BIN") orelse return null;
+    return std.mem.span(c_str);
+}
+
+const RunResult = struct {
+    code: u8,
+    stdout: []u8,
+    stderr: []u8,
+
+    fn deinit(self: *RunResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.stdout);
+        allocator.free(self.stderr);
+    }
+};
+
+fn shellCapture(allocator: std.mem.Allocator, store_dir: []const u8, script: []const u8) !RunResult {
+    const wrapped = try std.fmt.allocPrint(
+        allocator,
+        "export BOX_STORE='{s}'; export BOX_BIN='{s}'; {s}",
+        .{ store_dir, boxBin().?, script },
+    );
+    defer allocator.free(wrapped);
+
+    const argv = [_][]const u8{ "/bin/sh", "-c", wrapped };
+    const result = try std.process.run(allocator, std.testing.io, .{ .argv = &argv });
+
+    const code: u8 = switch (result.term) {
+        .exited => |c| c,
+        else => 255,
+    };
+    return .{ .code = code, .stdout = result.stdout, .stderr = result.stderr };
+}
+
+fn cliTmpDir(allocator: std.mem.Allocator) ![]u8 {
+    const ts: u64 = uniqueSuffix();
+    const dir = try std.fmt.allocPrint(allocator, "/tmp/box-cli-test-{d}", .{ts});
+    errdefer allocator.free(dir);
+    try std.Io.Dir.createDirAbsolute(std.testing.io, dir, .default_dir);
+    return dir;
+}
+
+fn cliCleanup(allocator: std.mem.Allocator, dir: []u8) void {
+    std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+    allocator.free(dir);
+}
+
+test "cli: init honors BOX_STORE and does not litter cwd" {
+    const a = std.testing.allocator;
+    if (boxBin() == null) return error.SkipZigTest;
+
+    const store = try cliTmpDir(a);
+    defer cliCleanup(a, store);
+    const workdir = try cliTmpDir(a);
+    defer cliCleanup(a, workdir);
+
+    {
+        const script = try std.fmt.allocPrint(a, "cd '{s}' && \"$BOX_BIN\" init", .{workdir});
+        defer a.free(script);
+        var r = try shellCapture(a, store, script);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(u8, 0), r.code);
+        // Store initialized where BOX_STORE points...
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, store) != null);
+    }
+
+    // ...and no stray .box/ in the working directory.
+    const stray = try std.fs.path.join(a, &.{ workdir, ".box" });
+    defer a.free(stray);
+    const opened = std.Io.Dir.openDirAbsolute(std.testing.io, stray, .{});
+    try std.testing.expectError(error.FileNotFound, opened);
+
+    const jsonl = try std.fs.path.join(a, &.{ store, "messages.jsonl" });
+    defer a.free(jsonl);
+    const f = try std.Io.Dir.openFileAbsolute(std.testing.io, jsonl, .{});
+    f.close(std.testing.io);
+}
+
+test "cli: send/list --json/read --json round-trip with escaping and created_at" {
+    const a = std.testing.allocator;
+    if (boxBin() == null) return error.SkipZigTest;
+
+    const store = try cliTmpDir(a);
+    defer cliCleanup(a, store);
+
+    {
+        var r = try shellCapture(a, store, "\"$BOX_BIN\" init >/dev/null && \"$BOX_BIN\" send orchestrator -f 'agent \"quoted\"' -s 'INITIAL_REVIEW' -m 'body text' -q");
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(u8, 0), r.code);
+    }
+    {
+        var r = try shellCapture(a, store, "\"$BOX_BIN\" list --json");
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(u8, 0), r.code);
+        // Sender with a quote must be escaped into valid JSON.
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "\"from\":\"agent \\\"quoted\\\"\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "\"created_at\":\"") != null);
+
+        // And the whole payload must parse as JSON.
+        const trimmed = std.mem.trim(u8, r.stdout, " \n\r\t");
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, trimmed, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value == .array);
+        try std.testing.expectEqual(@as(usize, 1), parsed.value.array.items.len);
+    }
+    {
+        var r = try shellCapture(a, store, "id=$(\"$BOX_BIN\" list --json | sed -E 's/.*\"id\":\"([^\"]+)\".*/\\1/'); \"$BOX_BIN\" read \"$id\" --json");
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(u8, 0), r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "\"body\":\"body text\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "\"status\":\"read\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "\"created_at\":\"") != null);
+
+        const trimmed = std.mem.trim(u8, r.stdout, " \n\r\t");
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, trimmed, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value == .object);
+    }
+}
+
+test "cli: concurrent senders never corrupt the JSONL" {
+    const a = std.testing.allocator;
+    if (boxBin() == null) return error.SkipZigTest;
+
+    const store = try cliTmpDir(a);
+    defer cliCleanup(a, store);
+
+    {
+        var r = try shellCapture(a, store,
+            \\"$BOX_BIN" init >/dev/null
+            \\for w in 1 2 3 4; do
+            \\  ( i=1; while [ $i -le 10 ]; do "$BOX_BIN" send orchestrator -f "agent-$w" -s "msg-$w-$i" -q >/dev/null || exit 1; i=$((i+1)); done ) &
+            \\done
+            \\wait
+        );
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(u8, 0), r.code);
+    }
+
+    // Every line in the JSONL must be valid JSON and all 40 ids distinct.
+    const jsonl = try std.fs.path.join(a, &.{ store, "messages.jsonl" });
+    defer a.free(jsonl);
+    const file = try std.Io.Dir.openFileAbsolute(std.testing.io, jsonl, .{});
+    defer file.close(std.testing.io);
+    const size = try file.length(std.testing.io);
+    const buf = try a.alloc(u8, size);
+    defer a.free(buf);
+    _ = try file.readPositionalAll(std.testing.io, buf, 0);
+
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, buf, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+        parsed.deinit();
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 40), count);
+
+    {
+        var r = try shellCapture(a, store, "\"$BOX_BIN\" list --json");
+        defer r.deinit(a);
+        const trimmed = std.mem.trim(u8, r.stdout, " \n\r\t");
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, trimmed, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 40), parsed.value.array.items.len);
+    }
 }
