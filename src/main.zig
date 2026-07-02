@@ -3,7 +3,7 @@ const box = @import("box");
 
 const Store = box.Store;
 
-fn writeJsonString(writer: anytype, s: []const u8) !void {
+fn writeJsonString(writer: *std.Io.Writer, s: []const u8) !void {
     try writer.writeByte('"');
     for (s) |c| {
         switch (c) {
@@ -24,16 +24,41 @@ fn writeJsonString(writer: anytype, s: []const u8) !void {
     try writer.writeByte('"');
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+/// Render epoch milliseconds as ISO 8601 UTC ("2026-07-02T12:34:56.789Z"),
+/// the format the README documents for created_at. Stored as integer ms in
+/// the JSONL/DB; formatted only at the output boundary.
+fn writeIso8601(writer: *std.Io.Writer, ms: i64) !void {
+    const clamped: u64 = if (ms < 0) 0 else @intCast(ms);
+    const epoch_secs = std.time.epoch.EpochSeconds{ .secs = clamped / 1000 };
+    const year_day = epoch_secs.getEpochDay().calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    const day_secs = epoch_secs.getDaySeconds();
+    try writer.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
+        year_day.year,
+        month_day.month.numeric(),
+        @as(u6, month_day.day_index) + 1,
+        day_secs.getHoursIntoDay(),
+        day_secs.getMinutesIntoHour(),
+        day_secs.getSecondsIntoMinute(),
+        clamped % 1000,
+    });
+}
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+fn writeCreatedAtField(writer: *std.Io.Writer, ms: i64) !void {
+    try writer.writeAll(",\"created_at\":\"");
+    try writeIso8601(writer, ms);
+    try writer.writeByte('"');
+}
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
+    const arena_alloc = init.arena.allocator();
+
+    const args = try init.minimal.args.toSlice(arena_alloc);
 
     var stdout_buf: [8192]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
     defer stdout.flush() catch {};
 
@@ -55,14 +80,14 @@ pub fn main() !void {
     }
 
     if (std.mem.eql(u8, cmd, "init")) {
-        cmdInit(allocator, stdout, cmd_args) catch |err| dieOnError(err);
+        cmdInit(allocator, io, init.environ_map, stdout, cmd_args) catch |err| dieOnError(err);
         return;
     }
 
-    const store_dir = discoverStore(allocator) catch |err| dieOnError(err);
+    const store_dir = discoverStore(allocator, io, init.environ_map) catch |err| dieOnError(err);
     defer allocator.free(store_dir);
 
-    var store = Store.open(allocator, store_dir) catch |err| dieOnError(err);
+    var store = Store.open(allocator, io, store_dir) catch |err| dieOnError(err);
     defer store.deinit();
 
     if (std.mem.eql(u8, cmd, "send")) {
@@ -78,7 +103,7 @@ pub fn main() !void {
     } else if (std.mem.eql(u8, cmd, "search")) {
         cmdSearch(stdout, &store, cmd_args) catch |err| dieOnError(err);
     } else if (std.mem.eql(u8, cmd, "inbox")) {
-        cmdInbox(allocator, stdout, &store, cmd_args) catch |err| dieOnError(err);
+        cmdInbox(stdout, &store, cmd_args) catch |err| dieOnError(err);
     } else if (std.mem.eql(u8, cmd, "thread")) {
         cmdThread(allocator, stdout, &store, cmd_args) catch |err| dieOnError(err);
     } else {
@@ -86,7 +111,7 @@ pub fn main() !void {
     }
 }
 
-fn cmdInit(allocator: std.mem.Allocator, stdout: *std.Io.Writer, args: []const [:0]const u8) !void {
+fn cmdInit(allocator: std.mem.Allocator, io: std.Io, environ_map: *std.process.Environ.Map, stdout: *std.Io.Writer, args: []const [:0]const u8) !void {
     var json = false;
 
     for (args) |arg| {
@@ -97,32 +122,45 @@ fn cmdInit(allocator: std.mem.Allocator, stdout: *std.Io.Writer, args: []const [
         }
     }
 
-    const cwd = try std.fs.cwd().realpathAlloc(allocator, ".");
-    defer allocator.free(cwd);
-    const store_dir = try std.fs.path.join(allocator, &.{ cwd, ".box" });
+    // Honor BOX_STORE so orchestrators that point every box command at a
+    // session store (e.g. review-crew) initialize that store rather than
+    // littering a stray .box/ in whatever directory they happen to run from.
+    const store_dir = blk: {
+        if (environ_map.get("BOX_STORE")) |env| {
+            if (std.fs.path.isAbsolute(env)) {
+                break :blk try allocator.dupe(u8, env);
+            }
+            const cwd = try std.process.currentPathAlloc(io, allocator);
+            defer allocator.free(cwd);
+            break :blk try std.fs.path.join(allocator, &.{ cwd, env });
+        }
+        const cwd = try std.process.currentPathAlloc(io, allocator);
+        defer allocator.free(cwd);
+        break :blk try std.fs.path.join(allocator, &.{ cwd, ".box" });
+    };
     defer allocator.free(store_dir);
 
-    std.fs.makeDirAbsolute(store_dir) catch |err| switch (err) {
+    std.Io.Dir.createDirAbsolute(io, store_dir, .default_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
 
     const jsonl_path = try std.fs.path.join(allocator, &.{ store_dir, "messages.jsonl" });
     defer allocator.free(jsonl_path);
-    if (!fileExists(jsonl_path)) {
-        var file = try std.fs.createFileAbsolute(jsonl_path, .{});
-        file.close();
+    if (!fileExists(io, jsonl_path)) {
+        const file = try std.Io.Dir.createFileAbsolute(io, jsonl_path, .{});
+        file.close(io);
     }
 
     const gitignore_path = try std.fs.path.join(allocator, &.{ store_dir, ".gitignore" });
     defer allocator.free(gitignore_path);
-    if (!fileExists(gitignore_path)) {
-        var file = try std.fs.createFileAbsolute(gitignore_path, .{});
-        defer file.close();
-        _ = try file.write("*.db\n*.db-wal\n*.db-shm\n");
+    if (!fileExists(io, gitignore_path)) {
+        const file = try std.Io.Dir.createFileAbsolute(io, gitignore_path, .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "*.db\n*.db-wal\n*.db-shm\n");
     }
 
-    var store = try Store.open(allocator, store_dir);
+    var store = try Store.open(allocator, io, store_dir);
     defer store.deinit();
 
     if (json) {
@@ -242,15 +280,15 @@ fn cmdList(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store, 
         while (try box.sqlite.step(stmt)) {
             if (!first) try stdout.writeByte(',');
             first = false;
-            try stdout.print("{{\"id\":\"{s}\",\"from\":\"{s}\",\"to\":\"{s}\",\"subject\":", .{
-                box.sqlite.columnText(stmt, 0),
-                box.sqlite.columnText(stmt, 1),
-                box.sqlite.columnText(stmt, 2),
-            });
+            try stdout.print("{{\"id\":\"{s}\",\"from\":", .{box.sqlite.columnText(stmt, 0)});
+            try writeJsonString(stdout, box.sqlite.columnText(stmt, 1));
+            try stdout.writeAll(",\"to\":");
+            try writeJsonString(stdout, box.sqlite.columnText(stmt, 2));
+            try stdout.writeAll(",\"subject\":");
             try writeJsonString(stdout, box.sqlite.columnText(stmt, 3));
-            try stdout.print(",\"status\":\"{s}\"}}", .{
-                box.sqlite.columnText(stmt, 4),
-            });
+            try stdout.print(",\"status\":\"{s}\"", .{box.sqlite.columnText(stmt, 4)});
+            try writeCreatedAtField(stdout, box.sqlite.columnInt64(stmt, 5));
+            try stdout.writeByte('}');
         }
         try stdout.writeAll("]\n");
     } else {
@@ -274,7 +312,7 @@ fn cmdList(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store, 
     }
 }
 
-fn cmdInbox(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store, args: []const [:0]const u8) !void {
+fn cmdInbox(stdout: *std.Io.Writer, store: *Store, args: []const [:0]const u8) !void {
     var recipient: ?[]const u8 = null;
     var json = false;
 
@@ -301,14 +339,13 @@ fn cmdInbox(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store,
         while (try box.sqlite.step(stmt)) {
             if (!first) try stdout.writeByte(',');
             first = false;
-            try stdout.print("{{\"id\":\"{s}\",\"from\":\"{s}\",\"subject\":", .{
-                box.sqlite.columnText(stmt, 0),
-                box.sqlite.columnText(stmt, 1),
-            });
+            try stdout.print("{{\"id\":\"{s}\",\"from\":", .{box.sqlite.columnText(stmt, 0)});
+            try writeJsonString(stdout, box.sqlite.columnText(stmt, 1));
+            try stdout.writeAll(",\"subject\":");
             try writeJsonString(stdout, box.sqlite.columnText(stmt, 2));
-            try stdout.print(",\"status\":\"{s}\"}}", .{
-                box.sqlite.columnText(stmt, 3),
-            });
+            try stdout.print(",\"status\":\"{s}\"", .{box.sqlite.columnText(stmt, 3)});
+            try writeCreatedAtField(stdout, box.sqlite.columnInt64(stmt, 4));
+            try stdout.writeByte('}');
         }
         try stdout.writeAll("]\n");
     } else {
@@ -327,7 +364,6 @@ fn cmdInbox(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store,
             try stdout.print("{s:<28} {s:<8} {s:<12} {s}\n", .{ shortId(id), stat, from_display, subj_display });
         }
     }
-    _ = allocator;
 }
 
 fn cmdRead(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store, args: []const [:0]const u8) !void {
@@ -364,7 +400,9 @@ fn cmdRead(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store, 
         try writeJsonString(stdout, msg.subject);
         try stdout.writeAll(",\"body\":");
         try writeJsonString(stdout, msg.body);
-        try stdout.print(",\"thread_id\":\"{s}\",\"status\":\"{s}\"}}\n", .{ msg.thread_id, display_status });
+        try stdout.print(",\"thread_id\":\"{s}\",\"status\":\"{s}\"", .{ msg.thread_id, display_status });
+        try writeCreatedAtField(stdout, msg.created_at);
+        try stdout.writeAll("}\n");
     } else {
         try stdout.print("ID: {s}\n", .{msg.id});
         try stdout.print("From: {s}\n", .{if (msg.from.len > 0) msg.from else "(unknown)"});
@@ -464,7 +502,7 @@ fn cmdSearch(stdout: *std.Io.Writer, store: *Store, args: []const [:0]const u8) 
     if (query == null) die("query required", .{});
 
     const sql =
-        \\SELECT m.id, m.sender, m.recipient, m.subject, m.status
+        \\SELECT m.id, m.sender, m.recipient, m.subject, m.status, m.created_at
         \\FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
         \\WHERE messages_fts MATCH ?
         \\ORDER BY m.created_at DESC;
@@ -480,15 +518,15 @@ fn cmdSearch(stdout: *std.Io.Writer, store: *Store, args: []const [:0]const u8) 
         while (try box.sqlite.step(stmt)) {
             if (!first) try stdout.writeByte(',');
             first = false;
-            try stdout.print("{{\"id\":\"{s}\",\"from\":\"{s}\",\"to\":\"{s}\",\"subject\":", .{
-                box.sqlite.columnText(stmt, 0),
-                box.sqlite.columnText(stmt, 1),
-                box.sqlite.columnText(stmt, 2),
-            });
+            try stdout.print("{{\"id\":\"{s}\",\"from\":", .{box.sqlite.columnText(stmt, 0)});
+            try writeJsonString(stdout, box.sqlite.columnText(stmt, 1));
+            try stdout.writeAll(",\"to\":");
+            try writeJsonString(stdout, box.sqlite.columnText(stmt, 2));
+            try stdout.writeAll(",\"subject\":");
             try writeJsonString(stdout, box.sqlite.columnText(stmt, 3));
-            try stdout.print(",\"status\":\"{s}\"}}", .{
-                box.sqlite.columnText(stmt, 4),
-            });
+            try stdout.print(",\"status\":\"{s}\"", .{box.sqlite.columnText(stmt, 4)});
+            try writeCreatedAtField(stdout, box.sqlite.columnInt64(stmt, 5));
+            try stdout.writeByte('}');
         }
         try stdout.writeAll("]\n");
     } else {
@@ -549,10 +587,12 @@ fn cmdThread(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store
             try writeJsonString(stdout, box.sqlite.columnText(stmt, 3));
             try stdout.writeAll(",\"body\":");
             try writeJsonString(stdout, box.sqlite.columnText(stmt, 4));
-            try stdout.print(",\"thread_id\":\"{s}\",\"status\":\"{s}\"}}", .{
+            try stdout.print(",\"thread_id\":\"{s}\",\"status\":\"{s}\"", .{
                 box.sqlite.columnText(stmt, 5),
                 box.sqlite.columnText(stmt, 6),
             });
+            try writeCreatedAtField(stdout, box.sqlite.columnInt64(stmt, 7));
+            try stdout.writeByte('}');
         }
         try stdout.writeAll("]\n");
     } else {
@@ -577,36 +617,23 @@ fn cmdThread(allocator: std.mem.Allocator, stdout: *std.Io.Writer, store: *Store
     }
 }
 
-fn printMessageJson(stdout: *std.Io.Writer, msg: *const box.Message) !void {
-    try stdout.print("{{\"id\":\"{s}\",\"from\":", .{msg.id});
-    try writeJsonString(stdout, msg.from);
-    try stdout.writeAll(",\"to\":");
-    try writeJsonString(stdout, msg.to);
-    try stdout.writeAll(",\"subject\":");
-    try writeJsonString(stdout, msg.subject);
-    try stdout.writeAll(",\"body\":");
-    try writeJsonString(stdout, msg.body);
-    try stdout.print(",\"thread_id\":\"{s}\",\"status\":\"{s}\"}}\n", .{ msg.thread_id, msg.status });
-}
-
-fn discoverStore(allocator: std.mem.Allocator) ![]u8 {
-    if (std.process.getEnvVarOwned(allocator, "BOX_STORE")) |env| {
-        defer allocator.free(env);
+fn discoverStore(allocator: std.mem.Allocator, io: std.Io, environ_map: *std.process.Environ.Map) ![]u8 {
+    if (environ_map.get("BOX_STORE")) |env| {
         if (std.fs.path.isAbsolute(env)) {
             return try allocator.dupe(u8, env);
         }
-        const cwd = try std.fs.cwd().realpathAlloc(allocator, ".");
+        const cwd = try std.process.currentPathAlloc(io, allocator);
         defer allocator.free(cwd);
         return try std.fs.path.join(allocator, &.{ cwd, env });
-    } else |_| {}
+    }
 
-    const cwd = try std.fs.cwd().realpathAlloc(allocator, ".");
+    const cwd = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd);
 
     var current: []const u8 = cwd;
     while (true) {
         const candidate = try std.fs.path.join(allocator, &.{ current, ".box" });
-        if (dirExists(candidate)) return candidate;
+        if (dirExists(io, candidate)) return candidate;
         allocator.free(candidate);
 
         const parent = std.fs.path.dirname(current) orelse break;
@@ -617,14 +644,14 @@ fn discoverStore(allocator: std.mem.Allocator) ![]u8 {
     return box.StoreError.StoreNotFound;
 }
 
-fn dirExists(path: []const u8) bool {
-    var dir = std.fs.openDirAbsolute(path, .{}) catch return false;
-    dir.close();
+fn dirExists(io: std.Io, path: []const u8) bool {
+    var dir = std.Io.Dir.openDirAbsolute(io, path, .{}) catch return false;
+    dir.close(io);
     return true;
 }
 
-fn fileExists(path: []const u8) bool {
-    std.fs.accessAbsolute(path, .{}) catch return false;
+fn fileExists(io: std.Io, path: []const u8) bool {
+    std.Io.Dir.accessAbsolute(io, path, .{}) catch return false;
     return true;
 }
 
@@ -668,7 +695,7 @@ fn printUsage() void {
         \\Usage: box <command> [args] [--json]
         \\
         \\Commands:
-        \\  init                        Create .box store
+        \\  init                        Create store (at BOX_STORE if set, else ./.box)
         \\  send <to> -s "subject" [-f from] [-m body]
         \\                              Send a message
         \\  inbox <recipient>           List inbox for recipient
